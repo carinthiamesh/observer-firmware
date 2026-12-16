@@ -136,7 +136,7 @@ private:
     void renderSaverEyes(unsigned long now, float frameScale, float speed);
     void renderSaverMatrix(float speed);
     void renderSaverLife(float speed);
-    void renderSaverLastPacket(unsigned long now);
+    void renderSaverLastPacketFrame();
 
     void drawHeader(const char* title, uint8_t pageIdx, time_t nowEpoch);
     void drawApScreen(const DisplaySnapshot& data);

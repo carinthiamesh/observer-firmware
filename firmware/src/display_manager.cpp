@@ -327,8 +327,14 @@ void DisplayManager::loop(const DisplaySnapshot& data) {
                 _saverRxHops = data.lastRxHops;
                 _saverRxRssi = data.lastRxRssi;
                 _saverRxSnr = data.lastRxSnr;
-                _saverRxStartMs = now;
-                _saverRxUntilMs = now + 4600UL;
+                if (_saverRxUntilMs == 0 || now >= _saverRxUntilMs) {
+                    // Neu starten mit weichem Ausblenden des Screensavers (0..220ms)
+                    _saverRxStartMs = now;
+                } else {
+                    // Bereits sichtbar -> einfach sauber auf Haltephase verlaengern
+                    _saverRxStartMs = (now > 520UL) ? (now - 520UL) : 0;
+                }
+                _saverRxUntilMs = _saverRxStartMs + 4800UL;
             }
             const unsigned long elapsedMs = now - _lastFrameMs;
             if (elapsedMs >= SAVER_FRAME_INTERVAL_MS) {
@@ -756,58 +762,45 @@ float DisplayManager::getScreensaverSpeed() const {
     return sp;
 }
 
-void DisplayManager::renderSaverLastPacket(unsigned long now) {
-    const uint8_t saverBright = _configManager ? _configManager->getConfig().displayBrightness : 80;
-    const uint8_t targetContrast = max<uint8_t>(16, targetContrastForBrightness(saverBright));
-    const unsigned long age = now - _saverRxStartMs;
-    const unsigned long remain = (_saverRxUntilMs > now) ? (_saverRxUntilMs - now) : 0;
-
-    if (age < 240UL) {
-        const float t = static_cast<float>(age) / 240.0f;
-        applyContrastSmooth(max<uint8_t>(2, static_cast<uint8_t>(lroundf(t * targetContrast))));
-    } else if (remain < 360UL) {
-        const float t = static_cast<float>(remain) / 360.0f;
-        applyContrastSmooth(max<uint8_t>(2, static_cast<uint8_t>(lroundf(t * targetContrast))));
-    } else {
-        applyContrastSmooth(targetContrast);
-    }
-
+void DisplayManager::renderSaverLastPacketFrame() {
     // Subtiler Burn-In-Shift abhaengig von Sequenznummer
     const int ox = static_cast<int>(_lastSeenRxSeq % 3) - 1;
     const int oy = static_cast<int>((_lastSeenRxSeq / 3) % 3) - 1;
 
     _u8g2->clearBuffer();
-
-    // Ueberschrift (invertierter Balken): gehoerter Repeater / Node
-    const String title = truncateStr(_saverRxSender.isEmpty() ? String("LoRa RX") : _saverRxSender, 20);
-    _u8g2->setDrawColor(1);
-    _u8g2->drawBox(0, max(0, 1 + oy), 128, 13);
-    _u8g2->setDrawColor(0);
-    _u8g2->setFont(u8g2_font_6x10_tf);
-    _u8g2->drawStr(3 + ox, max(10, 11 + oy), title.c_str());
     _u8g2->setDrawColor(1);
 
-    // Mitte: Pakettyp + Hops (gross & sofort ablesbar)
-    char midLine[28];
-    if (_saverRxHops == 0) {
-        snprintf(midLine, sizeof(midLine), "%s  Direkt", _saverRxType.c_str());
-    } else if (_saverRxHops == 1) {
-        snprintf(midLine, sizeof(midLine), "%s  1 Hop", _saverRxType.c_str());
-    } else {
-        snprintf(midLine, sizeof(midLine), "%s  %u Hops", _saverRxType.c_str(), static_cast<unsigned>(_saverRxHops));
-    }
+    // Grosse, klare Ueberschrift (NICHT invertiert -> angenehm dunkel im Schlafzimmer!): gehoerter RPT / Node
+    const String title = truncateStr(_saverRxSender.isEmpty() ? String("LoRa RX") : _saverRxSender, 17);
     _u8g2->setFont(u8g2_font_7x14B_tf);
+    const int titleW = _u8g2->getStrWidth(title.c_str());
+    const int titleX = max(0, (128 - titleW) / 2 + ox);
+    _u8g2->drawStr(titleX, 22 + oy, title.c_str());
+
+    // Dezente duenne Trennlinie
+    _u8g2->drawHLine(16, 28 + oy, 96);
+
+    // Darunter klein & ruhig: Pakettyp + Hops
+    char midLine[32];
+    if (_saverRxHops == 0) {
+        snprintf(midLine, sizeof(midLine), "%s - Direkt", _saverRxType.c_str());
+    } else if (_saverRxHops == 1) {
+        snprintf(midLine, sizeof(midLine), "%s - 1 Hop", _saverRxType.c_str());
+    } else {
+        snprintf(midLine, sizeof(midLine), "%s - %u Hops", _saverRxType.c_str(), static_cast<unsigned>(_saverRxHops));
+    }
+    _u8g2->setFont(u8g2_font_6x10_tf);
     const int midW = _u8g2->getStrWidth(midLine);
     const int midX = max(0, (128 - midW) / 2 + ox);
-    _u8g2->drawStr(midX, 39 + oy, midLine);
+    _u8g2->drawStr(midX, 43 + oy, midLine);
 
-    // Unten dezent: RSSI & SNR
+    // Ganz unten klein: RSSI & SNR
     char sigLine[32];
-    snprintf(sigLine, sizeof(sigLine), "RSSI %.0fdBm  SNR %+.1f", _saverRxRssi, _saverRxSnr);
-    _u8g2->setFont(u8g2_font_6x10_tf);
+    snprintf(sigLine, sizeof(sigLine), "%.0fdBm  SNR %+.1f", _saverRxRssi, _saverRxSnr);
+    _u8g2->setFont(u8g2_font_5x8_tf);
     const int sigW = _u8g2->getStrWidth(sigLine);
     const int sigX = max(0, (128 - sigW) / 2 + ox);
-    _u8g2->drawStr(sigX, 58 + oy, sigLine);
+    _u8g2->drawStr(sigX, 57 + oy, sigLine);
 
     _u8g2->sendBuffer();
 }
@@ -822,15 +815,51 @@ void DisplayManager::renderScreensaver(unsigned long now, unsigned long elapsedM
         return;
     }
 
-    // Bei neuem LoRa-Paket weich auf das gehoerte Paket ueberblenden und danach zurueck zum Screensaver
+    // Weicher 2-Phasen-Uebergang ueber Schwarz bei neuem LoRa-Paket (gedimmt, schlafzimmertauglich!):
+    //   0..220ms:     Screensaver sanft ausblenden
+    //   220..280ms:   kurze Schwarzpause
+    //   280..540ms:   Last-Packet sanft einblenden (gleiche dunkle Saver-Helligkeit!)
+    //   540..4200ms:  ruhig anzeigen
+    //   4200..4500ms: Last-Packet sanft ausblenden
+    //   4500..4800ms: Screensaver sanft wieder einblenden
+    const uint8_t saverBright = _configManager ? _configManager->getConfig().displayBrightness : 80;
+    const uint8_t dimContrast = max<uint8_t>(6, static_cast<uint8_t>(targetContrastForBrightness(saverBright) / 2));
+
     if (_saverRxUntilMs != 0) {
         if (now < _saverRxUntilMs) {
-            renderSaverLastPacket(now);
-            return;
+            const unsigned long age = now - _saverRxStartMs;
+            if (age < 220UL) {
+                // Phase 1: laufenden Screensaver sanft auf 0 dimmen (weiter unten normal rendern)
+                const float inv = 1.0f - (static_cast<float>(age) / 220.0f);
+                applyContrastSmooth(max<uint8_t>(1, static_cast<uint8_t>(lroundf(inv * inv * dimContrast))));
+            } else if (age < 280UL) {
+                // Phase 2: kurze Schwarzpause
+                _u8g2->clearBuffer();
+                _u8g2->sendBuffer();
+                applyContrastSmooth(0);
+                return;
+            } else if (age < 4500UL) {
+                // Phase 3: Last-Packet einblenden (280..540), halten (540..4200), ausblenden (4200..4500)
+                if (age < 540UL) {
+                    const float t = static_cast<float>(age - 280UL) / 260.0f;
+                    applyContrastSmooth(max<uint8_t>(1, static_cast<uint8_t>(lroundf(t * t * dimContrast))));
+                } else if (age >= 4200UL) {
+                    const float inv = 1.0f - (static_cast<float>(age - 4200UL) / 300.0f);
+                    applyContrastSmooth(max<uint8_t>(1, static_cast<uint8_t>(lroundf(inv * inv * dimContrast))));
+                } else {
+                    applyContrastSmooth(dimContrast);
+                }
+                renderSaverLastPacketFrame();
+                return;
+            } else {
+                // Phase 4 (4500..4800ms): Screensaver sanft wieder einblenden (weiter unten normal rendern)
+                const float t = static_cast<float>(age - 4500UL) / 300.0f;
+                applyContrastSmooth(max<uint8_t>(1, static_cast<uint8_t>(lroundf(t * t * dimContrast))));
+            }
+        } else {
+            _saverRxUntilMs = 0;
+            applyContrastSmooth(dimContrast);
         }
-        _saverRxUntilMs = 0;
-        const uint8_t saverBright = _configManager ? _configManager->getConfig().displayBrightness : 80;
-        applyContrastSmooth(max<uint8_t>(10, static_cast<uint8_t>(targetContrastForBrightness(saverBright) / 2)));
     }
 
     const float speed = getScreensaverSpeed();
