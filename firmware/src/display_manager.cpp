@@ -19,7 +19,7 @@ constexpr unsigned long BTN_DEBOUNCE_MS = 50UL;
 constexpr unsigned long SHORT_PRESS_MAX_MS = 700UL;
 constexpr unsigned long LONG_PRESS_MIN_MS = 800UL;
 constexpr uint8_t TOTAL_PAGES = 6;
-constexpr uint8_t MENU_ITEMS = 8;
+constexpr uint8_t MENU_ITEMS = 9;
 }  // namespace
 
 void DisplayManager::begin(ConfigManager* configManager) {
@@ -320,7 +320,8 @@ void DisplayManager::loop(const DisplaySnapshot& data) {
         if (data.apMode) {
             wakeFromScreensaver(now);
         } else {
-            if (data.lastRxSeq > 0 && data.lastRxSeq != _lastSeenRxSeq) {
+            const bool rxPopEnabled = !_configManager || _configManager->getConfig().displayRxPopup;
+            if (rxPopEnabled && data.lastRxSeq > 0 && data.lastRxSeq != _lastSeenRxSeq) {
                 _lastSeenRxSeq = data.lastRxSeq;
                 _saverRxSender = data.lastRxSender;
                 _saverRxType = data.lastRxType;
@@ -332,9 +333,12 @@ void DisplayManager::loop(const DisplaySnapshot& data) {
                     _saverRxStartMs = now;
                 } else {
                     // Bereits sichtbar -> einfach sauber auf Haltephase verlaengern
-                    _saverRxStartMs = (now > 520UL) ? (now - 520UL) : 0;
+                    _saverRxStartMs = (now > 540UL) ? (now - 540UL) : 0;
                 }
-                _saverRxUntilMs = _saverRxStartMs + 4800UL;
+                _saverRxUntilMs = _saverRxStartMs + 4700UL;
+            } else if (!rxPopEnabled && data.lastRxSeq != _lastSeenRxSeq) {
+                _lastSeenRxSeq = data.lastRxSeq;
+                _saverRxUntilMs = 0;
             }
             const unsigned long elapsedMs = now - _lastFrameMs;
             if (elapsedMs >= SAVER_FRAME_INTERVAL_MS) {
@@ -480,7 +484,16 @@ void DisplayManager::executeMenuAction(unsigned long now) {
             _lastRenderMs = 0;
             break;
 
-        case 2:  // Auto-Rotate toggle
+        case 2:  // RX Packet Popup im Screensaver toggle
+            if (_configManager) {
+                auto& cfg = _configManager->getConfig();
+                cfg.displayRxPopup = !cfg.displayRxPopup;
+                _configManager->save();
+            }
+            _lastRenderMs = 0;
+            break;
+
+        case 3:  // Auto-Rotate toggle
             if (_configManager) {
                 auto& cfg = _configManager->getConfig();
                 cfg.displayAutorotate = !cfg.displayAutorotate;
@@ -489,7 +502,7 @@ void DisplayManager::executeMenuAction(unsigned long now) {
             _lastRenderMs = 0;
             break;
 
-        case 3:  // Flip 180
+        case 4:  // Flip 180
             if (_configManager) {
                 auto& cfg = _configManager->getConfig();
                 cfg.displayFlip = !cfg.displayFlip;
@@ -499,7 +512,7 @@ void DisplayManager::executeMenuAction(unsigned long now) {
             _lastRenderMs = 0;
             break;
 
-        case 4:  // Brightness Min / Low / Med / High
+        case 5:  // Brightness Min / Low / Med / High
             if (_configManager) {
                 auto& cfg = _configManager->getConfig();
                 if (cfg.displayBrightness <= 10) cfg.displayBrightness = 50;
@@ -512,7 +525,7 @@ void DisplayManager::executeMenuAction(unsigned long now) {
             _lastRenderMs = 0;
             break;
 
-        case 5:  // Reboot
+        case 6:  // Reboot
             showBootStatus("Rebooting...", "Bitte warten");
             if (_callbacks.onReboot) {
                 _callbacks.onReboot();
@@ -520,14 +533,14 @@ void DisplayManager::executeMenuAction(unsigned long now) {
             _mode = Mode::NORMAL;
             break;
 
-        case 6:  // Shutdown (Deep-Sleep)
+        case 7:  // Shutdown (Deep-Sleep)
             if (_callbacks.onShutdown) {
                 _callbacks.onShutdown();
             }
             _mode = Mode::NORMAL;
             break;
 
-        case 7:  // Exit
+        case 8:  // Exit
         default:
             _mode = Mode::NORMAL;
             _lastRenderMs = 0;
@@ -718,12 +731,13 @@ void DisplayManager::renderMenu() {
     String items[MENU_ITEMS];
     items[0] = "Fetch All Now";
     items[1] = "Saver: " + (cfg ? cfg->displayScreensaver : String("stars"));
-    items[2] = String("AutoRot: ") + ((cfg && cfg->displayAutorotate) ? "ON" : "OFF");
-    items[3] = String("Flip 180: ") + ((cfg && cfg->displayFlip) ? "ON" : "OFF");
-    items[4] = String("Bright: ") + brightnessLabel(cfg ? cfg->displayBrightness : 200);
-    items[5] = "Reboot";
-    items[6] = "Shutdown";
-    items[7] = "Exit";
+    items[2] = String("RX Pop: ") + ((!cfg || cfg->displayRxPopup) ? "ON" : "OFF");
+    items[3] = String("AutoRot: ") + ((cfg && cfg->displayAutorotate) ? "ON" : "OFF");
+    items[4] = String("Flip 180: ") + ((cfg && cfg->displayFlip) ? "ON" : "OFF");
+    items[5] = String("Bright: ") + brightnessLabel(cfg ? cfg->displayBrightness : 200);
+    items[6] = "Reboot";
+    items[7] = "Shutdown";
+    items[8] = "Exit";
 
     _u8g2->clearBuffer();
     _u8g2->setFont(u8g2_font_6x10_tf);
@@ -815,13 +829,14 @@ void DisplayManager::renderScreensaver(unsigned long now, unsigned long elapsedM
         return;
     }
 
-    // Weicher 2-Phasen-Uebergang ueber Schwarz bei neuem LoRa-Paket (gedimmt, schlafzimmertauglich!):
+    // Symmetrischer 2-Phasen-Uebergang ueber Schwarz bei neuem LoRa-Paket (gedimmt, schlafzimmertauglich!):
     //   0..220ms:     Screensaver sanft ausblenden
-    //   220..280ms:   kurze Schwarzpause
-    //   280..540ms:   Last-Packet sanft einblenden (gleiche dunkle Saver-Helligkeit!)
-    //   540..4200ms:  ruhig anzeigen
-    //   4200..4500ms: Last-Packet sanft ausblenden
-    //   4500..4800ms: Screensaver sanft wieder einblenden
+    //   220..280ms:   60 ms Schwarzpause
+    //   280..540ms:   Last-Packet sanft einblenden
+    //   540..4100ms:  ruhig anzeigen
+    //   4100..4340ms: Last-Packet sanft ausblenden
+    //   4340..4400ms: 60 ms Schwarzpause (symmetrisch!)
+    //   4400..4700ms: Screensaver sanft wieder einblenden
     const uint8_t saverBright = _configManager ? _configManager->getConfig().displayBrightness : 80;
     const uint8_t dimContrast = max<uint8_t>(6, static_cast<uint8_t>(targetContrastForBrightness(saverBright) / 2));
 
@@ -829,31 +844,37 @@ void DisplayManager::renderScreensaver(unsigned long now, unsigned long elapsedM
         if (now < _saverRxUntilMs) {
             const unsigned long age = now - _saverRxStartMs;
             if (age < 220UL) {
-                // Phase 1: laufenden Screensaver sanft auf 0 dimmen (weiter unten normal rendern)
+                // Phase 1: laufenden Screensaver sanft auf 0 dimmen
                 const float inv = 1.0f - (static_cast<float>(age) / 220.0f);
                 applyContrastSmooth(max<uint8_t>(1, static_cast<uint8_t>(lroundf(inv * inv * dimContrast))));
             } else if (age < 280UL) {
-                // Phase 2: kurze Schwarzpause
+                // Phase 2: 60 ms Schwarzpause vor Last-Packet
                 _u8g2->clearBuffer();
                 _u8g2->sendBuffer();
                 applyContrastSmooth(0);
                 return;
-            } else if (age < 4500UL) {
-                // Phase 3: Last-Packet einblenden (280..540), halten (540..4200), ausblenden (4200..4500)
+            } else if (age < 4340UL) {
+                // Phase 3: Last-Packet einblenden (280..540), halten (540..4100), ausblenden (4100..4340)
                 if (age < 540UL) {
                     const float t = static_cast<float>(age - 280UL) / 260.0f;
                     applyContrastSmooth(max<uint8_t>(1, static_cast<uint8_t>(lroundf(t * t * dimContrast))));
-                } else if (age >= 4200UL) {
-                    const float inv = 1.0f - (static_cast<float>(age - 4200UL) / 300.0f);
+                } else if (age >= 4100UL) {
+                    const float inv = 1.0f - (static_cast<float>(age - 4100UL) / 240.0f);
                     applyContrastSmooth(max<uint8_t>(1, static_cast<uint8_t>(lroundf(inv * inv * dimContrast))));
                 } else {
                     applyContrastSmooth(dimContrast);
                 }
                 renderSaverLastPacketFrame();
                 return;
+            } else if (age < 4400UL) {
+                // Phase 4: 60 ms Schwarzpause vor Rueckkehr zum Screensaver (identisch zum Hin-Uebergang!)
+                _u8g2->clearBuffer();
+                _u8g2->sendBuffer();
+                applyContrastSmooth(0);
+                return;
             } else {
-                // Phase 4 (4500..4800ms): Screensaver sanft wieder einblenden (weiter unten normal rendern)
-                const float t = static_cast<float>(age - 4500UL) / 300.0f;
+                // Phase 5 (4400..4700ms): Screensaver sanft von 0 wieder einblenden
+                const float t = static_cast<float>(age - 4400UL) / 300.0f;
                 applyContrastSmooth(max<uint8_t>(1, static_cast<uint8_t>(lroundf(t * t * dimContrast))));
             }
         } else {

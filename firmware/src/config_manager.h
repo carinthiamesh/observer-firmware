@@ -56,6 +56,7 @@ struct ObserverConfig {
     float screensaverSpeed = 0.5f;
     uint8_t displayBrightness = 200;
     bool displayFlip = false;
+    bool displayRxPopup = true;    // Letztes LoRa-Paket im Screensaver einblenden
     bool ledEnabled = true;
     String ledMode = "fade";       // fade, blink, off
     uint8_t ledBrightness = 140;   // 10..255 (PWM Max-Helligkeit)

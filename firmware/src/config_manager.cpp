@@ -337,6 +337,7 @@ String ConfigManager::toJson(bool includePrivateKey, bool forStorage) const {
     doc["screensaver_speed"] = _config.screensaverSpeed;
     doc["display_brightness"] = _config.displayBrightness;
     doc["display_flip"] = _config.displayFlip;
+    doc["display_rx_popup"] = _config.displayRxPopup;
     doc["led_enabled"] = _config.ledEnabled;
     doc["led_mode"] = _config.ledMode;
     doc["led_brightness"] = _config.ledBrightness;
@@ -450,6 +451,7 @@ bool ConfigManager::fromJson(const String& jsonStr, bool fromStorage) {
     if (rawBright > 255) rawBright = 255;
     parsed.displayBrightness = static_cast<uint8_t>(rawBright);
     parsed.displayFlip = doc["display_flip"] | _config.displayFlip;
+    parsed.displayRxPopup = doc["display_rx_popup"] | _config.displayRxPopup;
     parsed.ledEnabled = doc["led_enabled"] | _config.ledEnabled;
     if (!doc["led_mode"].isNull()) {
         parsed.ledMode = normalizeLedMode(doc["led_mode"] | "fade");
@@ -730,6 +732,7 @@ bool ConfigManager::mergeFromJson(const String& jsonStr, String& outError) {
         merged.displayBrightness = static_cast<uint8_t>(b);
     }
     if (!doc["display_flip"].isNull()) merged.displayFlip = doc["display_flip"] | false;
+    if (!doc["display_rx_popup"].isNull()) merged.displayRxPopup = doc["display_rx_popup"] | true;
     if (!doc["led_enabled"].isNull()) merged.ledEnabled = doc["led_enabled"] | true;
     if (!doc["led_mode"].isNull()) merged.ledMode = normalizeLedMode(doc["led_mode"] | "fade");
     if (!doc["led_brightness"].isNull()) {

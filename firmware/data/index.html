@@ -826,6 +826,10 @@
                     <input type="checkbox" id="cfg-disp-flip" onchange="updateOledPreviewControls()">
                     <span>Anzeige um 180° drehen (Flip)</span>
                   </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="cfg-disp-rxpop" checked>
+                    <span>Letztes Paket im Screensaver einblenden</span>
+                  </label>
                 </div>
               </div>
               <div class="hint">Aenderungen werden nach dem Speichern sofort live auf dem OLED uebernommen.</div>
@@ -2123,6 +2127,8 @@
           document.getElementById('cfg-disp-bright').value = br;
           document.getElementById('cfg-disp-bright-val').textContent = br;
           document.getElementById('cfg-disp-flip').checked = cfg.display_flip === true;
+          const rxPopEl = document.getElementById('cfg-disp-rxpop');
+          if (rxPopEl) rxPopEl.checked = cfg.display_rx_popup !== false;
           const ledMode = (cfg.led_enabled === false) ? 'off' : (cfg.led_mode || 'fade');
           document.getElementById('cfg-led-mode').value = ledMode;
           const ledBr = (cfg.led_brightness !== undefined) ? cfg.led_brightness : 140;
@@ -2273,6 +2279,7 @@
         screensaver_speed: parseFloat(document.getElementById('cfg-disp-speed').value) || 0.5,
         display_brightness: Math.min(255, Math.max(1, parseInt(document.getElementById('cfg-disp-bright').value, 10) || 200)),
         display_flip: document.getElementById('cfg-disp-flip').checked,
+        display_rx_popup: document.getElementById('cfg-disp-rxpop') ? document.getElementById('cfg-disp-rxpop').checked : true,
         led_mode: document.getElementById('cfg-led-mode').value,
         led_enabled: document.getElementById('cfg-led-mode').value !== 'off',
         led_brightness: Math.min(255, Math.max(10, parseInt(document.getElementById('cfg-led-bright').value, 10) || 140)),
