@@ -543,6 +543,16 @@ void OtaManager::installTaskEntry(void* arg) {
 }
 
 void OtaManager::runCheck() {
+    if (_onBeforeOta) {
+        _onBeforeOta();
+    }
+    struct ResumeGuard {
+        std::function<void()>& fn;
+        ~ResumeGuard() {
+            if (fn) fn();
+        }
+    } resumeGuard{_onAfterOta};
+
     ReleaseInfo info;
     String err;
     if (!fetchRelease(info, err)) {
@@ -578,10 +588,16 @@ void OtaManager::runInstall() {
         size = _release.assetSize;
     }
     EventLog::instance().log("SYS", "info", "OTA: Download " + tag + " gestartet");
+    if (_onBeforeOta) {
+        _onBeforeOta();
+    }
     String err;
     if (!downloadAndFlash(url, size, err)) {
         writerAbort();
         fail("Online-Update fehlgeschlagen: " + err);
+        if (_onAfterOta) {
+            _onAfterOta();
+        }
         return;
     }
     finishSuccess("Update auf " + tag + " installiert, Neustart...");

@@ -395,6 +395,25 @@ void stopAllMqttClients() {
     for (size_t i = 0; i < mqttSlotCount; ++i) {
         if (mqttSlots[i].client) {
             esp_mqtt_client_stop(mqttSlots[i].client);
+            mqttSlots[i].connected.store(false);
+        }
+    }
+}
+
+void pauseMqttClientsForOta() {
+    if (!mqttClientsStarted) return;
+    Serial.printf("[OTA] Pausiere MQTT-Clients fuer TLS-RAM (Heap vorher: %u B)\n", ESP.getFreeHeap());
+    stopAllMqttClients();
+    vTaskDelay(pdMS_TO_TICKS(180));
+    Serial.printf("[OTA] MQTT pausiert (Heap jetzt: %u B)\n", ESP.getFreeHeap());
+}
+
+void resumeMqttClientsAfterOta() {
+    if (!mqttClientsStarted || isApMode || WiFi.status() != WL_CONNECTED) return;
+    Serial.println("[OTA] Starte MQTT-Clients wieder...");
+    for (size_t i = 0; i < mqttSlotCount; ++i) {
+        if (mqttSlots[i].active && mqttSlots[i].client) {
+            esp_mqtt_client_start(mqttSlots[i].client);
         }
     }
 }
@@ -611,6 +630,7 @@ void setup() {
         rebootRequestedAtMs = millis();
         rebootScheduled = true;
     });
+    otaManager.setNetworkPauseCallbacks(pauseMqttClientsForOta, resumeMqttClientsAfterOta);
 
     // 1. Display (falls vorhanden) mit geladener Config & Callbacks starten
     DisplayCallbacks dispCb;

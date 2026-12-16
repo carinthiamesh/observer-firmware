@@ -25,6 +25,10 @@ public:
     // Muss regelmaessig aus loop() aufgerufen werden (Rollback-Bestaetigung).
     void loop(bool wifiStaConnected, bool wifiConfigured);
     void setRebootCallback(std::function<void()> cb) { _requestReboot = std::move(cb); }
+    void setNetworkPauseCallbacks(std::function<void()> onBefore, std::function<void()> onAfter) {
+        _onBeforeOta = std::move(onBefore);
+        _onAfterOta = std::move(onAfter);
+    }
 
     bool isSupported() const { return _supported; }
     bool isBusy() const;
@@ -76,6 +80,8 @@ private:
 
     ConfigManager& _configManager;
     std::function<void()> _requestReboot;
+    std::function<void()> _onBeforeOta;
+    std::function<void()> _onAfterOta;
 
     bool _supported = false;
     bool _pendingVerify = false;
