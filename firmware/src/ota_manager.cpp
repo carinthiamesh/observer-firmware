@@ -7,6 +7,7 @@
 #include <esp_idf_version.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <memory>
 #include <time.h>
 
 #include "board_config.h"
@@ -36,6 +37,10 @@ constexpr uint32_t VERIFY_TIMEOUT_MS = 180000UL; // ohne WLAN-Verbindung bis dah
 constexpr size_t MAX_NOTES_CHARS = 4000;
 constexpr size_t HTTP_RX_BUFFER = 4096;  // GitHub-Redirect-Location-Header ist sehr lang
 constexpr size_t HTTP_TX_BUFFER = 2048;
+constexpr size_t HTTP_CHECK_RX_BUFFER = 2048;
+constexpr size_t HTTP_CHECK_TX_BUFFER = 1024;
+constexpr size_t OTA_TASK_STACK_BYTES = 16384; // mbedTLS + esp_crt_bundle + ArduinoJson auf V3 (ohne PSRAM)
+constexpr uint32_t OTA_MIN_FREE_HEAP = 48000;
 constexpr int HTTP_TIMEOUT_MS = 20000;
 constexpr int MAX_REDIRECTS = 5;
 constexpr uint16_t CHIP_ID_ESP32S3 = 9;
@@ -141,12 +146,13 @@ bool openWithRedirects(esp_http_client_handle_t client, int64_t& contentLength, 
     return false;
 }
 
-esp_http_client_handle_t createClient(const String& url) {
+esp_http_client_handle_t createClient(const String& url, size_t rxBuf = HTTP_RX_BUFFER, size_t txBuf = HTTP_TX_BUFFER) {
     esp_http_client_config_t cfg = {};
     cfg.url = url.c_str();
     cfg.timeout_ms = HTTP_TIMEOUT_MS;
-    cfg.buffer_size = HTTP_RX_BUFFER;
-    cfg.buffer_size_tx = HTTP_TX_BUFFER;
+    cfg.buffer_size = rxBuf;
+    cfg.buffer_size_tx = txBuf;
+    cfg.keep_alive_enable = false;
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
     cfg.disable_auto_redirect = true;  // Redirects selbst behandeln (Streaming)
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
@@ -487,8 +493,13 @@ bool OtaManager::startCheck(String& err) {
         err = "Es laeuft bereits ein Update";
         return false;
     }
+    if (ESP.getFreeHeap() < OTA_MIN_FREE_HEAP) {
+        err = "Zu wenig freier RAM fuer TLS-Check (" + String(ESP.getFreeHeap() / 1024) + " KB)";
+        setState(State::ERROR, err);
+        return false;
+    }
     setState(State::CHECKING, "Suche nach Updates...");
-    if (xTaskCreatePinnedToCore(checkTaskEntry, "ota_check", 10240, this, 1, nullptr, 1) != pdPASS) {
+    if (xTaskCreatePinnedToCore(checkTaskEntry, "ota_check", OTA_TASK_STACK_BYTES, this, 1, nullptr, 1) != pdPASS) {
         err = "Task konnte nicht gestartet werden";
         setState(State::ERROR, err);
         return false;
@@ -513,7 +524,7 @@ bool OtaManager::startInstall(String& err) {
         }
     }
     setState(State::DOWNLOADING, "Download wird gestartet...");
-    if (xTaskCreatePinnedToCore(installTaskEntry, "ota_install", 10240, this, 1, nullptr, 1) != pdPASS) {
+    if (xTaskCreatePinnedToCore(installTaskEntry, "ota_install", OTA_TASK_STACK_BYTES, this, 1, nullptr, 1) != pdPASS) {
         err = "Task konnte nicht gestartet werden";
         setState(State::ERROR, err);
         return false;
@@ -578,7 +589,7 @@ void OtaManager::runInstall() {
 
 bool OtaManager::fetchRelease(ReleaseInfo& out, String& err) {
     const String url = _configManager.getConfig().otaUrl;
-    esp_http_client_handle_t client = createClient(url);
+    esp_http_client_handle_t client = createClient(url, HTTP_CHECK_RX_BUFFER, HTTP_CHECK_TX_BUFFER);
     if (!client) {
         err = "HTTP-Client konnte nicht erstellt werden";
         return false;
@@ -601,8 +612,8 @@ bool OtaManager::fetchRelease(ReleaseInfo& out, String& err) {
     filter["assets"][0]["size"] = true;
 
     JsonDocument doc;
-    HttpStreamReader reader(client);
-    const DeserializationError jerr = deserializeJson(doc, reader, DeserializationOption::Filter(filter));
+    std::unique_ptr<HttpStreamReader> reader(new HttpStreamReader(client));
+    const DeserializationError jerr = deserializeJson(doc, *reader, DeserializationOption::Filter(filter));
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     if (jerr) {

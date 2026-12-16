@@ -29,6 +29,9 @@ const IPAddress AP_GATEWAY(192, 168, 4, 1);
 const IPAddress AP_SUBNET(255, 255, 255, 0);
 
 constexpr unsigned long WIFI_CONNECT_TIMEOUT_MS = 30000UL;
+constexpr unsigned long WIFI_RECONNECT_AFTER_MS = 15000UL;
+constexpr unsigned long WIFI_RECONNECT_INTERVAL_MS = 30000UL;
+constexpr unsigned long AP_STA_RETRY_INTERVAL_MS = 180000UL;
 constexpr unsigned long REBOOT_DELAY_MS = 600UL;
 constexpr int MQTT_RECONNECT_BACKOFF_MS = 5000;
 constexpr const char* NTP_SERVER = "pool.ntp.org";
@@ -56,6 +59,11 @@ MqttBrokerSlot mqttSlots[ConfigManager::MAX_MQTT_BROKERS];
 size_t mqttSlotCount = 0;
 
 bool isApMode = false;
+unsigned long wifiLostSinceMs = 0;
+unsigned long lastWifiReconnectMs = 0;
+unsigned long apModeStartedAtMs = 0;
+unsigned long lastApStaRetryMs = 0;
+bool mqttClientsStarted = false;
 bool rebootScheduled = false;
 unsigned long rebootRequestedAtMs = 0;
 bool shutdownScheduled = false;
@@ -70,6 +78,8 @@ bool isNtpSynced() {
 
 void startAccessPoint() {
     isApMode = true;
+    apModeStartedAtMs = millis();
+    lastApStaRetryMs = apModeStartedAtMs;
     WiFi.disconnect(true, true);
     WiFi.mode(WIFI_AP);
     WiFi.softAPConfig(AP_IP, AP_GATEWAY, AP_SUBNET);
@@ -88,6 +98,8 @@ bool connectWifiStation() {
     }
 
     Serial.printf("[WIFI] Verbinde mit SSID '%s' (Timeout 30s)...\n", cfg.wifiSsid.c_str());
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(true);
     WiFi.mode(WIFI_STA);
     WiFi.disconnect(true, false);
     delay(100);
@@ -660,9 +672,65 @@ void setup() {
     // 5. Alle aktivierten MQTT-Broker erst starten, wenn LoRa, WLAN und Webserver bereit sind
     if (wifiConnected) {
         startMqttClients();
+        mqttClientsStarted = true;
     }
 
     Serial.println("[SYS] Setup abgeschlossen.");
+}
+
+void maintainWifiConnection(unsigned long nowMs) {
+    if (!configManager.hasValidWifi()) {
+        return;
+    }
+    if (isApMode) {
+        // Im Fallback-AP alle 3 Minuten automatisch wieder STA versuchen, solange niemand im Setup-AP haengt
+        if (WiFi.softAPgetStationNum() == 0 && (nowMs - lastApStaRetryMs) >= AP_STA_RETRY_INTERVAL_MS) {
+            lastApStaRetryMs = nowMs;
+            Serial.println("[WIFI] AP-Retry: Versuche erneut Verbindung zum konfigurierten WLAN...");
+            EventLog::instance().log("SYS", "info", "WLAN-Retry aus Fallback-AP...");
+            if (connectWifiStation()) {
+                EventLog::instance().log("SYS", "ok", "WLAN wiederverbunden: " + WiFi.localIP().toString());
+                syncNtpTime();
+                if (!mqttClientsStarted) {
+                    startMqttClients();
+                    mqttClientsStarted = true;
+                }
+            } else {
+                startAccessPoint();
+            }
+        }
+        return;
+    }
+
+    const bool hasIp = (WiFi.status() == WL_CONNECTED) && (WiFi.localIP() != IPAddress(0, 0, 0, 0));
+    if (hasIp) {
+        if (wifiLostSinceMs != 0) {
+            Serial.printf("[WIFI] Verbindung/DHCP wiederhergestellt: IP=%s, RSSI=%d dBm\n",
+                          WiFi.localIP().toString().c_str(), WiFi.RSSI());
+            EventLog::instance().log("SYS", "ok", "WLAN/DHCP wiederhergestellt: " + WiFi.localIP().toString());
+            wifiLostSinceMs = 0;
+        }
+        return;
+    }
+
+    if (wifiLostSinceMs == 0) {
+        wifiLostSinceMs = nowMs;
+        Serial.println("[WIFI] Verbindung oder DHCP-Lease verloren - warte auf Auto-Reconnect...");
+        return;
+    }
+
+    if ((nowMs - wifiLostSinceMs) >= WIFI_RECONNECT_AFTER_MS &&
+        (lastWifiReconnectMs == 0 || (nowMs - lastWifiReconnectMs) >= WIFI_RECONNECT_INTERVAL_MS)) {
+        lastWifiReconnectMs = nowMs;
+        const auto& cfg = configManager.getConfig();
+        Serial.printf("[WIFI] Aktiver Reconnect / DHCP-Renew zu '%s'...\n", cfg.wifiSsid.c_str());
+        EventLog::instance().log("SYS", "warn", "WLAN/DHCP verloren -> Reconnect zu " + cfg.wifiSsid);
+        WiFi.disconnect(false, false);
+        delay(50);
+        WiFi.setAutoReconnect(true);
+        WiFi.setHostname(cfg.nodeName.c_str());
+        WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
+    }
 }
 
 void loop() {
@@ -676,6 +744,7 @@ void loop() {
     }
 
     processSerialCommands();
+    maintainWifiConnection(millis());
     otaManager.loop(!isApMode && WiFi.status() == WL_CONNECTED, configManager.hasValidWifi());
 
     if (rebootScheduled && (millis() - rebootRequestedAtMs) >= REBOOT_DELAY_MS) {
@@ -761,6 +830,13 @@ void loop() {
         snap.lastRepeaterRssi = last.rssi;
         snap.lastRepeaterSnr = last.snr;
     }
+    const auto& lrx = loraHandler.getLastRxPacket();
+    snap.lastRxSeq = lrx.seq;
+    snap.lastRxSender = lrx.senderName;
+    snap.lastRxType = lrx.payloadType;
+    snap.lastRxHops = lrx.hopCount;
+    snap.lastRxRssi = lrx.rssi;
+    snap.lastRxSnr = lrx.snr;
     displayManager.loop(snap);
 #endif
 

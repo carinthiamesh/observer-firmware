@@ -247,6 +247,37 @@ void ObserverWebServer::handleGetStatus(AsyncWebServerRequest* request) {
     doc["repeaters_total"] = cfg.repeaters.size();
     doc["repeaters_enabled"] = enabledRepeaters;
 
+    const auto& lrx = _loraHandler.getLastRxPacket();
+    if (lrx.seq > 0) {
+        JsonObject rxObj = doc["last_rx"].to<JsonObject>();
+        rxObj["seq"] = lrx.seq;
+        rxObj["sender"] = lrx.senderName;
+        rxObj["type"] = lrx.payloadType;
+        rxObj["hops"] = lrx.hopCount;
+        rxObj["rssi"] = roundf(lrx.rssi * 10.0f) / 10.0f;
+        rxObj["snr"] = roundf(lrx.snr * 10.0f) / 10.0f;
+        rxObj["epoch"] = static_cast<int64_t>(lrx.epoch);
+        rxObj["age_s"] = static_cast<uint32_t>((millis() - lrx.millisAt) / 1000UL);
+    } else {
+        doc["last_rx"] = nullptr;
+    }
+
+    JsonArray dhArr = doc["direct_heard"].to<JsonArray>();
+    const auto directNodes = _loraHandler.getDirectHeardNodes();
+    const unsigned long nowMs = millis();
+    for (const auto& dn : directNodes) {
+        JsonObject o = dhArr.add<JsonObject>();
+        o["id"] = dn.id;
+        o["name"] = dn.name;
+        o["role"] = dn.role;
+        o["last_type"] = dn.lastType;
+        o["rssi"] = roundf(dn.lastRssi * 10.0f) / 10.0f;
+        o["snr"] = roundf(dn.lastSnr * 10.0f) / 10.0f;
+        o["rx_count"] = dn.rxCount;
+        o["last_seen_epoch"] = static_cast<int64_t>(dn.lastSeenEpoch);
+        o["age_s"] = static_cast<uint32_t>((nowMs - dn.lastSeenMs) / 1000UL);
+    }
+
     JsonArray repArr = doc["repeaters"].to<JsonArray>();
     for (const auto& r : cfg.repeaters) {
         JsonObject ro = repArr.add<JsonObject>();

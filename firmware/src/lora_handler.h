@@ -110,6 +110,29 @@
 #include <SPI.h>
 #endif
 
+struct DirectHeardNode {
+    String id;          // PubKey (64 hex) oder Hop-Prefix (2-6 hex)
+    String name;        // Bekannter Name (aus ADVERT oder Repeater-Config)
+    String role;        // "repeater", "room", "companion", "unknown"
+    String lastType;    // Letzter Pakettyp (ADVERT, REQ, GRP_TXT, ...)
+    float lastRssi = 0.0f;
+    float lastSnr = 0.0f;
+    uint32_t rxCount = 0;
+    time_t lastSeenEpoch = 0;
+    unsigned long lastSeenMs = 0;
+};
+
+struct LastRxPacketInfo {
+    uint32_t seq = 0;
+    String senderName;
+    String payloadType;
+    uint8_t hopCount = 0;
+    float rssi = 0.0f;
+    float snr = 0.0f;
+    time_t epoch = 0;
+    unsigned long millisAt = 0;
+};
+
 struct RepeaterHealthResult {
     String repeaterName;
     String repeaterPubkey;
@@ -240,6 +263,8 @@ public:
     uint16_t getObserverBatteryMv() const { return _observerBattMv; }
     int8_t getObserverBatteryPct() const { return MeshCoreProto::mvToLiIonPercent(_observerBattMv); }
     const String& getLastHealthCheckSummary() const { return _lastHealthCheckSummary; }
+    const LastRxPacketInfo& getLastRxPacket() const { return _lastRxPacket; }
+    std::vector<DirectHeardNode> getDirectHeardNodes() const;
 
     static constexpr uint8_t HOP_COUNT_UNKNOWN = 0xFF;
 
@@ -269,6 +294,9 @@ private:
 
     void publishRepeaterHealth(const RepeaterHealthResult& result);
     void publishReceivedPacket(const uint8_t* data, size_t len, float rssi, float snr);
+    void recordPassiveRxPacket(const uint8_t* data, size_t len, float rssi, float snr);
+    String resolveNodeNameByPrefix(const String& hexPrefix) const;
+    static const char* payloadTypeName(uint8_t payloadType);
     void processIncomingPackets();
     void processHealthStateMachine(unsigned long now);
     void handleHealthResponsePacket(const uint8_t* packet, size_t len, float rssi, float snr);
@@ -323,6 +351,9 @@ private:
     int8_t _txPowerDbm = LORA_DEFAULT_TX_POWER_DBM;
     volatile bool _radioConfigDirty = false;
     uint32_t _packetsReceived = 0;
+    LastRxPacketInfo _lastRxPacket;
+    std::vector<DirectHeardNode> _directHeard;
+    std::map<String, String> _passiveNameCache; // Uppercase PubKey-Prefix / Full-PubKey -> Name
 
     // Scheduler & State Machine
     unsigned long _lastHealthCheckStartMs = 0;

@@ -681,6 +681,33 @@
 
       <section class="panel">
         <div class="panel-head">
+          <h2>Direkt gehoerte Repeater (passiv)</h2>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <span class="card-sub" id="st-last-rx" style="margin:0;">Letztes Paket: --</span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Repeater / Hop</th>
+                <th>Letzter Typ</th>
+                <th>RSSI</th>
+                <th>SNR</th>
+                <th>Pakete</th>
+                <th>Zuletzt gehoert</th>
+                <th>CoreScope</th>
+              </tr>
+            </thead>
+            <tbody id="st-direct-body">
+              <tr><td colspan="7" style="color:var(--text-muted); text-align:center;">Noch keine direkt gehoerten Repeater seit Boot...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
           <h2>Aktive MQTT Topics</h2>
           <button class="btn btn-sm btn-danger" onclick="rebootDevice()">Neu starten</button>
         </div>
@@ -1199,6 +1226,7 @@
           (d.check_in_progress ? ' · Abfrage laeuft...' : '');
 
         renderStatusRepeaters(d.repeaters || [], Boolean(d.check_in_progress || d.trace_in_progress));
+        renderDirectHeard(d.direct_heard || [], d.last_rx || null);
       } catch (err) {
         showBanner('Status konnte nicht geladen werden: ' + err.message, 'error');
       }
@@ -1224,6 +1252,84 @@
       if (row) {
         row.style.display = expandedRepeaters.has(pubkey) ? 'table-row' : 'none';
       }
+    }
+
+    let coreScopeNodesCache = null;
+    let coreScopeFetchStarted = false;
+    function ensureCoreScopeNodes() {
+      if (coreScopeFetchStarted) return;
+      coreScopeFetchStarted = true;
+      fetch('https://map.carinthiamesh.com/api/nodes?limit=2000')
+        .then(r => r.ok ? r.json() : null)
+        .then(body => {
+          const arr = Array.isArray(body) ? body : (body && body.nodes) || [];
+          coreScopeNodesCache = arr.map(n => ({
+            pubkey: String(n.public_key || n.pubkey || '').toUpperCase(),
+            name: String(n.name || ''),
+            role: String(n.role || '')
+          })).filter(n => n.pubkey);
+        })
+        .catch(() => {});
+    }
+
+    function lookupCoreScopeNode(idHex) {
+      if (!coreScopeNodesCache || !idHex) return null;
+      const pref = String(idHex).toUpperCase();
+      return coreScopeNodesCache.find(n => n.pubkey === pref || (n.pubkey.startsWith(pref) && (n.role === 'repeater' || n.role === 'room')))
+        || coreScopeNodesCache.find(n => n.pubkey.startsWith(pref))
+        || null;
+    }
+
+    function formatAgeShort(sec) {
+      if (sec === undefined || sec === null) return '--';
+      const s = Math.max(0, Number(sec));
+      if (s < 60) return 'vor ' + Math.round(s) + 's';
+      if (s < 3600) return 'vor ' + Math.floor(s / 60) + 'm';
+      return 'vor ' + Math.floor(s / 3600) + 'h';
+    }
+
+    function renderDirectHeard(list, lastRx) {
+      ensureCoreScopeNodes();
+      const lrxEl = document.getElementById('st-last-rx');
+      if (lrxEl) {
+        if (lastRx) {
+          lrxEl.textContent = 'Letztes Paket: ' + (lastRx.sender || '--') + ' · ' + (lastRx.type || 'PKT') +
+            ' (' + (lastRx.hops || 0) + ' Hops · ' + Number(lastRx.rssi || 0).toFixed(0) + ' dBm · ' + formatAgeShort(lastRx.age_s) + ')';
+        } else {
+          lrxEl.textContent = 'Letztes Paket: --';
+        }
+      }
+      const tbody = document.getElementById('st-direct-body');
+      if (!tbody) return;
+      if (!list || list.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" style="color:var(--text-muted); text-align:center;">Noch keine direkt gehoerten Repeater seit Boot...</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map(d => {
+        const cs = lookupCoreScopeNode(d.id);
+        const dispName = d.name || (cs && cs.name) || ('Hop ' + String(d.id || '').slice(0, 4));
+        const fullKey = (String(d.id || '').length === 64) ? d.id : (cs ? cs.pubkey : '');
+        const hopPrefix = String(d.id || '').slice(0, 4);
+        const snrVal = Number(d.snr || 0);
+        const snrCls = snrVal >= 2 ? 'c-ok' : (snrVal >= -5 ? 'c-warn' : 'c-err');
+        const linkHtml = fullKey
+          ? '<a class="btn btn-sm btn-secondary" href="https://map.carinthiamesh.com/#/nodes/' + encodeURIComponent(fullKey.toLowerCase()) + '" target="_blank" rel="noopener">Map / Reach →</a>'
+          : '<span class="mono" style="font-size:11px; color:var(--text-muted);">' + escapeHtml(hopPrefix) + '</span>';
+        return `
+          <tr>
+            <td>
+              <div style="font-weight:600;">${escapeHtml(dispName)}</div>
+              <div class="mono" style="font-size:11px; color:var(--text-muted);">Hop-Prefix: ${escapeHtml(hopPrefix)}</div>
+            </td>
+            <td><span class="pill pill-muted">${escapeHtml(d.last_type || 'PKT')}</span></td>
+            <td class="num">${Number(d.rssi || 0).toFixed(0)} dBm</td>
+            <td class="num"><span class="${snrCls}">${snrVal >= 0 ? '+' : ''}${snrVal.toFixed(1)} dB</span></td>
+            <td class="num">${d.rx_count || 1}</td>
+            <td class="num">${formatAgeShort(d.age_s)}</td>
+            <td>${linkHtml}</td>
+          </tr>
+        `;
+      }).join('');
     }
 
     function renderStatusRepeaters(list, busy) {

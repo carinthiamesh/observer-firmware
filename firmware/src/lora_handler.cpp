@@ -1665,9 +1665,208 @@ void LoraHandler::runMockRepeaterCheck(const RepeaterConfig& rep) {
     }
 }
 
+const char* LoraHandler::payloadTypeName(uint8_t payloadType) {
+    switch (payloadType) {
+        case 0: return "REQ";
+        case 1: return "RESP";
+        case 2: return "TXT_MSG";
+        case 3: return "ACK";
+        case 4: return "ADVERT";
+        case 5: return "GRP_TXT";
+        case 6: return "GRP_DATA";
+        case 7: return "ANON_REQ";
+        case 8: return "PATH";
+        case 9: return "TRACE";
+        case 10: return "MULTIPART";
+        case 11: return "CONTROL";
+        case 15: return "RAW";
+        default: return "PKT";
+    }
+}
+
+String LoraHandler::resolveNodeNameByPrefix(const String& hexPrefix) const {
+    if (hexPrefix.isEmpty()) return "";
+    String pref = hexPrefix;
+    pref.toUpperCase();
+
+    // 1. Zuerst in konfigurierten Repeatern nachsehen
+    const auto& cfg = _configManager.getConfig();
+    for (const auto& r : cfg.repeaters) {
+        String pk = r.pubkey;
+        pk.toUpperCase();
+        if (!pk.isEmpty() && pk.startsWith(pref) && !r.name.isEmpty()) {
+            return r.name;
+        }
+    }
+    // 2. Danach im passiven ADVERT-Cache (exakter Treffer oder Prefix)
+    auto exact = _passiveNameCache.find(pref);
+    if (exact != _passiveNameCache.end() && !exact->second.isEmpty()) {
+        return exact->second;
+    }
+    for (const auto& kv : _passiveNameCache) {
+        if (kv.first.startsWith(pref) && !kv.second.isEmpty()) {
+            return kv.second;
+        }
+    }
+    return "";
+}
+
+std::vector<DirectHeardNode> LoraHandler::getDirectHeardNodes() const {
+    return _directHeard;
+}
+
+void LoraHandler::recordPassiveRxPacket(const uint8_t* data, size_t len, float rssi, float snr) {
+    if (!data || len < 2) return;
+
+    const uint8_t header = data[0];
+    const uint8_t routeType = header & 0x03;
+    const uint8_t pType = (header >> 2) & 0x0F;
+    const char* pTypeStr = payloadTypeName(pType);
+
+    size_t off = (routeType == 0 || routeType == 3) ? 5 : 1; // Transport-Codes (4B) ueberspringen
+    if (off >= len) return;
+
+    const uint8_t pathDesc = data[off++];
+    const uint8_t hopSize = ((pathDesc >> 6) & 0x03) + 1;
+    const uint8_t hopCount = pathDesc & 0x3F;
+    const size_t pathBytes = static_cast<size_t>(hopCount) * static_cast<size_t>(hopSize);
+    if (off + pathBytes > len) return;
+
+    String directId;
+    String directName;
+    String directRole = "unknown";
+
+    // Letzter Hop im Pfad = der Repeater, den wir physisch direkt ueber Funk gehoert haben
+    if (hopCount > 0) {
+        const size_t lastHopOff = off + (static_cast<size_t>(hopCount - 1) * static_cast<size_t>(hopSize));
+        directId = bytesToHex(data + lastHopOff, hopSize);
+        directId.toUpperCase();
+        directName = resolveNodeNameByPrefix(directId);
+        directRole = "repeater";
+    }
+
+    const size_t payloadOff = off + pathBytes;
+    String advPubkey;
+    String advName;
+    String advRole = "unknown";
+
+    // Passives Lernen aus ADVERT-Paketen (PubKey + Name + Rolle)
+    if (pType == 4 && payloadOff + 101 <= len) {
+        advPubkey = bytesToHex(data + payloadOff, 32);
+        advPubkey.toUpperCase();
+        const uint8_t flags = data[payloadOff + 100];
+        const uint8_t rType = flags & 0x0F;
+        if (rType == 2) advRole = "repeater";
+        else if (rType == 3) advRole = "room";
+        else if (rType == 1) advRole = "companion";
+        else if (rType == 4) advRole = "sensor";
+
+        size_t nameOff = payloadOff + 101;
+        if (flags & 0x10) nameOff += 8; // lat/lon
+        if (flags & 0x20) nameOff += 2; // feat1
+        if (flags & 0x40) nameOff += 2; // feat2
+        if ((flags & 0x80) && nameOff < len) {
+            String nm;
+            const size_t maxName = std::min<size_t>(len - nameOff, 32);
+            for (size_t i = 0; i < maxName; ++i) {
+                const char ch = static_cast<char>(data[nameOff + i]);
+                if (ch == '\0') break;
+                if (static_cast<uint8_t>(ch) >= 0x20) nm += ch;
+            }
+            nm.trim();
+            if (!nm.isEmpty()) {
+                advName = nm;
+                if (_passiveNameCache.size() > 96) {
+                    _passiveNameCache.erase(_passiveNameCache.begin());
+                }
+                _passiveNameCache[advPubkey] = advName;
+            }
+        }
+        // Direkt gehoertes 0-Hop-ADVERT -> das ist ein direkter Nachbar!
+        if (hopCount == 0) {
+            directId = advPubkey;
+            directName = advName;
+            directRole = advRole;
+        }
+    }
+
+    // Direkt gehoerten Repeater/Node in Ringliste (max 24 Eintraege) pflegen
+    if (!directId.isEmpty() && (directRole == "repeater" || directRole == "room" || hopCount > 0)) {
+        const unsigned long nowMs = millis();
+        const time_t nowEp = time(nullptr);
+        bool updated = false;
+        for (auto& d : _directHeard) {
+            const bool match = (d.id == directId) ||
+                               (d.id.length() == 64 && directId.length() <= 6 && d.id.startsWith(directId)) ||
+                               (directId.length() == 64 && d.id.length() <= 6 && directId.startsWith(d.id));
+            if (match) {
+                if (directId.length() > d.id.length()) d.id = directId;
+                if (!directName.isEmpty()) d.name = directName;
+                else if (d.name.isEmpty()) d.name = resolveNodeNameByPrefix(d.id);
+                if (directRole != "unknown") d.role = directRole;
+                d.lastType = pTypeStr;
+                d.lastRssi = rssi;
+                d.lastSnr = snr;
+                d.rxCount++;
+                d.lastSeenEpoch = nowEp;
+                d.lastSeenMs = nowMs;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            DirectHeardNode node;
+            node.id = directId;
+            node.name = !directName.isEmpty() ? directName : resolveNodeNameByPrefix(directId);
+            node.role = directRole;
+            node.lastType = pTypeStr;
+            node.lastRssi = rssi;
+            node.lastSnr = snr;
+            node.rxCount = 1;
+            node.lastSeenEpoch = nowEp;
+            node.lastSeenMs = nowMs;
+            _directHeard.push_back(std::move(node));
+            if (_directHeard.size() > 24) {
+                // Aeltesten Eintrag entfernen
+                size_t oldestIdx = 0;
+                for (size_t i = 1; i < _directHeard.size(); ++i) {
+                    if (_directHeard[i].lastSeenMs < _directHeard[oldestIdx].lastSeenMs) {
+                        oldestIdx = i;
+                    }
+                }
+                _directHeard.erase(_directHeard.begin() + static_cast<ptrdiff_t>(oldestIdx));
+            }
+        }
+        // Nach letztem Empfang sortieren (neueste oben)
+        std::sort(_directHeard.begin(), _directHeard.end(), [](const DirectHeardNode& a, const DirectHeardNode& b) {
+            return a.lastSeenMs > b.lastSeenMs;
+        });
+    }
+
+    // Letztes RX-Paket fuer OLED-Screensaver & Web-UI aktualisieren
+    _lastRxPacket.seq++;
+    if (!directName.isEmpty()) {
+        _lastRxPacket.senderName = directName;
+    } else if (!advName.isEmpty()) {
+        _lastRxPacket.senderName = advName;
+    } else if (!directId.isEmpty()) {
+        _lastRxPacket.senderName = "RPT " + directId.substring(0, std::min<size_t>(4, directId.length()));
+    } else {
+        _lastRxPacket.senderName = "LoRa Node";
+    }
+    _lastRxPacket.payloadType = pTypeStr;
+    _lastRxPacket.hopCount = hopCount;
+    _lastRxPacket.rssi = rssi;
+    _lastRxPacket.snr = snr;
+    _lastRxPacket.epoch = time(nullptr);
+    _lastRxPacket.millisAt = millis();
+}
+
 void LoraHandler::publishReceivedPacket(const uint8_t* data, size_t len, float rssi, float snr) {
+    recordPassiveRxPacket(data, len, rssi, snr);
     EventLog::instance().log("RX", "info",
-                             "LoRa Paket empfangen (" + String(len) + " Bytes)",
+                             "LoRa Paket empfangen (" + String(len) + " Bytes, " + _lastRxPacket.payloadType +
+                             ", " + String(_lastRxPacket.hopCount) + " Hops)",
                              true, rssi, snr);
 
     if (!_publishFn || !_connectedFn || !_connectedFn()) {

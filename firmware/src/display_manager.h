@@ -44,6 +44,13 @@ struct DisplaySnapshot {
     int8_t lastRepeaterBattPct = -1;
     float lastRepeaterRssi = 0.0f;
     float lastRepeaterSnr = 0.0f;
+
+    uint32_t lastRxSeq = 0;
+    String lastRxSender;
+    String lastRxType;
+    uint8_t lastRxHops = 0;
+    float lastRxRssi = 0.0f;
+    float lastRxSnr = 0.0f;
 };
 
 struct DisplayCallbacks {
@@ -129,6 +136,7 @@ private:
     void renderSaverEyes(unsigned long now, float frameScale, float speed);
     void renderSaverMatrix(float speed);
     void renderSaverLife(float speed);
+    void renderSaverLastPacket(unsigned long now);
 
     void drawHeader(const char* title, uint8_t pageIdx, time_t nowEpoch);
     void drawApScreen(const DisplaySnapshot& data);
@@ -214,6 +222,14 @@ private:
     unsigned long _eyeNextBlinkMs = 0;
     unsigned long _eyeNextLookMs = 0;
     uint32_t _lastSeenRxPackets = 0;
+    uint32_t _lastSeenRxSeq = 0;
+    unsigned long _saverRxStartMs = 0;
+    unsigned long _saverRxUntilMs = 0;
+    String _saverRxSender;
+    String _saverRxType;
+    uint8_t _saverRxHops = 0;
+    float _saverRxRssi = 0.0f;
+    float _saverRxSnr = 0.0f;
     uint8_t _eyeTwitchFrames = 0;
 
     // Matrix state
