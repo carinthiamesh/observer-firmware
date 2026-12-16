@@ -1259,21 +1259,35 @@
     }
 
     let coreScopeNodesCache = null;
-    let coreScopeFetchStarted = false;
+    let coreScopeFetchPromise = null;
+    let lastDirectHeardRaw = [];
+    const coreScopeReachCache = new Map();
+
+    function getCoreScopeBaseUrl() {
+      const inp = document.getElementById('cfg-corescope-url');
+      return ((inp && inp.value) ? inp.value : 'https://map.carinthiamesh.com').trim().replace(/\/+$/, '');
+    }
+
     function ensureCoreScopeNodes() {
-      if (coreScopeFetchStarted) return;
-      coreScopeFetchStarted = true;
-      fetch('https://map.carinthiamesh.com/api/nodes?limit=2000')
+      if (coreScopeNodesCache && coreScopeNodesCache.length > 0) return Promise.resolve(coreScopeNodesCache);
+      if (coreScopeFetchPromise) return coreScopeFetchPromise;
+      const baseUrl = getCoreScopeBaseUrl();
+      coreScopeFetchPromise = fetch(baseUrl + '/api/nodes?limit=2000', { mode: 'cors' })
         .then(r => r.ok ? r.json() : null)
         .then(body => {
           const arr = Array.isArray(body) ? body : (body && body.nodes) || [];
           coreScopeNodesCache = arr.map(n => ({
             pubkey: String(n.public_key || n.pubkey || '').toUpperCase(),
             name: String(n.name || ''),
-            role: String(n.role || '')
+            role: String(n.role || '').toLowerCase()
           })).filter(n => n.pubkey);
+          return coreScopeNodesCache;
         })
-        .catch(() => {});
+        .catch(() => {
+          coreScopeFetchPromise = null;
+          return [];
+        });
+      return coreScopeFetchPromise;
     }
 
     function lookupCoreScopeNode(idHex) {
@@ -1282,6 +1296,229 @@
       return coreScopeNodesCache.find(n => n.pubkey === pref || (n.pubkey.startsWith(pref) && (n.role === 'repeater' || n.role === 'room')))
         || coreScopeNodesCache.find(n => n.pubkey.startsWith(pref))
         || null;
+    }
+
+    async function fetchCoreScopeReach(baseUrl, pubkeyUpper) {
+      const key = String(pubkeyUpper || '').toUpperCase();
+      if (!key || key.length < 16) return null;
+      if (coreScopeReachCache.has(key)) return coreScopeReachCache.get(key);
+      try {
+        const res = await fetch(baseUrl + '/api/nodes/' + encodeURIComponent(key.toLowerCase()) + '/reach', { mode: 'cors' });
+        if (!res.ok) return null;
+        const data = await res.json();
+        coreScopeReachCache.set(key, data);
+        return data;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function mergeDirectHeardList(list) {
+      const merged = [];
+      const byKey = new Map();
+      (list || []).forEach(d => {
+        const cs = lookupCoreScopeNode(d.id);
+        const dispName = d.name || (cs && cs.name) || ('Hop ' + String(d.id || '').slice(0, 4));
+        const fullKey = (String(d.id || '').length === 64) ? String(d.id).toUpperCase() : (cs ? cs.pubkey : '');
+        const dedupKey = fullKey || dispName.toUpperCase();
+        const prev = byKey.get(dedupKey);
+        if (prev) {
+          prev.rx_count = (prev.rx_count || 0) + (d.rx_count || 1);
+          prev.rssi = (Number(prev.rssi || 0) + Number(d.rssi || 0)) / 2;
+          prev.snr = (Number(prev.snr || 0) + Number(d.snr || 0)) / 2;
+          if (String(d.id || '').length > String(prev.id || '').length) prev.id = d.id;
+          if ((d.age_s || 0) < (prev.age_s || 0)) { prev.age_s = d.age_s; prev.last_type = d.last_type; }
+        } else {
+          const item = Object.assign({}, d, { _dispName: dispName, _fullKey: fullKey });
+          byKey.set(dedupKey, item);
+          merged.push(item);
+        }
+      });
+      return merged;
+    }
+
+    async function getDirectHeardCandidates() {
+      await ensureCoreScopeNodes();
+      if (!lastDirectHeardRaw || lastDirectHeardRaw.length === 0) {
+        try {
+          const r = await fetch('/api/status', { cache: 'no-store' });
+          if (r.ok) {
+            const st = await r.json();
+            if (Array.isArray(st.direct_heard)) lastDirectHeardRaw = st.direct_heard;
+          }
+        } catch (_) {}
+      }
+      return mergeDirectHeardList(lastDirectHeardRaw)
+        .filter(d => d._fullKey && d._fullKey.length === 64)
+        .sort((a, b) => Number(b.snr || -99) - Number(a.snr || -99));
+    }
+
+    function normalizeReachLinks(reachData) {
+      if (!reachData || !Array.isArray(reachData.links)) return [];
+      return reachData.links
+        .map(lk => ({
+          pubkey: String(lk.pubkey || '').toUpperCase(),
+          name: String(lk.name || (lk.pubkey || '').slice(0, 8)),
+          role: String(lk.role || '').toLowerCase(),
+          bidir: Boolean(lk.bidir),
+          bottleneck: Number(lk.bottleneck || 0),
+          we_hear: Number(lk.we_hear || 0),
+          they_hear: Number(lk.they_hear || 0)
+        }))
+        .filter(lk => lk.pubkey.length === 64 && (!lk.role || lk.role === 'repeater' || lk.role === 'room'));
+    }
+
+    async function autoFindRepeaterPath(btn) {
+      const item = btn && btn.closest('.repeater-item');
+      if (!item) return;
+      const pubkey = (item.querySelector('.rep-pubkey').value || '').trim().toUpperCase();
+      const pathInput = item.querySelector('.rep-path');
+      const hintEl = item.querySelector('.rep-path-hint');
+
+      if (!/^[0-9A-F]{64}$/.test(pubkey)) {
+        if (hintEl) hintEl.innerHTML = '<span class="c-err">Bitte zuerst einen gueltigen 64-stelligen Public Key eintragen.</span>';
+        return;
+      }
+
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Suche...';
+      if (hintEl) hintEl.textContent = 'Ermittle beste Route ueber CoreScope Reach...';
+
+      try {
+        const baseUrl = getCoreScopeBaseUrl();
+        const directList = await getDirectHeardCandidates();
+        if (directList.length === 0) {
+          if (hintEl) hintEl.innerHTML = '<span class="c-warn">Noch keine direkt gehoerten Repeater im Observer-Cache — kurz auf LoRa-Empfang warten oder Pfad manuell eintragen.</span>';
+          return;
+        }
+
+        const directMap = new Map();
+        directList.forEach(d => directMap.set(d._fullKey, d));
+        const fmtSnr = (d) => {
+          const s = Number(d.snr || 0);
+          return (s >= 0 ? '+' : '') + s.toFixed(1) + ' dB';
+        };
+
+        // 0-Hop: Ziel wird direkt mit brauchbarem Signal gehoert
+        if (directMap.has(pubkey)) {
+          const d0 = directMap.get(pubkey);
+          if (Number(d0.snr || -99) >= -6.0) {
+            pathInput.value = '';
+            if (hintEl) {
+              hintEl.innerHTML = '<span class="c-ok">✓ Direkt gehoert</span> (' + escapeHtml(d0._dispName) + ', ' +
+                Math.round(Number(d0.rssi || 0)) + ' dBm / SNR ' + fmtSnr(d0) + ') — kein Zwischen-Hop noetig (Pfad leer).';
+            }
+            return;
+          }
+        }
+
+        // 1-Hop: Observer -> A -> Ziel (1 API-Call: Reach des Ziels)
+        const targetReach = await fetchCoreScopeReach(baseUrl, pubkey);
+        const targetLinks = normalizeReachLinks(targetReach);
+        if (targetLinks.length === 0) {
+          if (hintEl) hintEl.innerHTML = '<span class="c-warn">Keine Reach-Links fuer diesen Repeater in CoreScope gefunden — Pfad manuell eintragen.</span>';
+          return;
+        }
+
+        let best1 = null;
+        for (const lk of targetLinks) {
+          if (directMap.has(lk.pubkey)) {
+            const dA = directMap.get(lk.pubkey);
+            const score = (lk.bidir ? 1000 : 0) + Math.min(200, (lk.bottleneck || lk.they_hear || lk.we_hear || 1) * 8) + (Number(dA.snr || 0) + 15) * 10;
+            if (!best1 || score > best1.score) {
+              best1 = { lk, dA, score };
+            }
+          }
+        }
+        if (best1) {
+          pathInput.value = best1.lk.pubkey.slice(0, 4);
+          if (hintEl) {
+            hintEl.innerHTML = '<span class="c-ok">✓ 1 Hop gefunden:</span> Observer → <strong>' + escapeHtml(best1.dA._dispName) +
+              '</strong> (' + fmtSnr(best1.dA) + ') → Ziel' + (best1.lk.bidir ? ' · bidir ✓' : ' · unidir');
+          }
+          return;
+        }
+
+        // 2-Hop: Observer -> A -> B -> Ziel (parallele Reach-Abfrage der Top-6 Nachbarn B des Ziels)
+        const topB = targetLinks
+          .slice()
+          .sort((a, b) => (Number(b.bidir) - Number(a.bidir)) || (b.bottleneck - a.bottleneck) || (b.they_hear - a.they_hear))
+          .slice(0, 6);
+        const bReaches = await Promise.all(topB.map(b => fetchCoreScopeReach(baseUrl, b.pubkey).then(r => ({ b, links: normalizeReachLinks(r) }))));
+
+        let best2 = null;
+        for (const entry of bReaches) {
+          for (const lkA of entry.links) {
+            if (lkA.pubkey === pubkey) continue;
+            if (directMap.has(lkA.pubkey)) {
+              const dA = directMap.get(lkA.pubkey);
+              const bothBidir = lkA.bidir && entry.b.bidir;
+              const minBot = Math.min(lkA.bottleneck || lkA.they_hear || 1, entry.b.bottleneck || entry.b.they_hear || 1);
+              const score = (bothBidir ? 2000 : ((lkA.bidir || entry.b.bidir) ? 800 : 0)) + Math.min(200, minBot * 8) + (Number(dA.snr || 0) + 15) * 10;
+              if (!best2 || score > best2.score) {
+                best2 = { a: lkA, b: entry.b, dA, bothBidir, score };
+              }
+            }
+          }
+        }
+        if (best2) {
+          pathInput.value = best2.a.pubkey.slice(0, 4) + ', ' + best2.b.pubkey.slice(0, 4);
+          if (hintEl) {
+            hintEl.innerHTML = '<span class="c-ok">✓ 2 Hops gefunden:</span> Observer → <strong>' + escapeHtml(best2.dA._dispName) +
+              '</strong> (' + fmtSnr(best2.dA) + ') → <strong>' + escapeHtml(best2.b.name) + '</strong> → Ziel' +
+              (best2.bothBidir ? ' · bidir ✓' : '');
+          }
+          return;
+        }
+
+        // 3-Hop (Meet-in-the-Middle): Observer -> A -> M -> B -> Ziel
+        const midToB = new Map();
+        for (const entry of bReaches) {
+          for (const lkM of entry.links) {
+            if (lkM.pubkey === pubkey || lkM.pubkey === entry.b.pubkey) continue;
+            const mScore = (lkM.bidir && entry.b.bidir ? 1000 : 0) + Math.min(lkM.bottleneck || 1, entry.b.bottleneck || 1) * 5;
+            const prev = midToB.get(lkM.pubkey);
+            if (!prev || mScore > prev.mScore) {
+              midToB.set(lkM.pubkey, { m: lkM, b: entry.b, mScore });
+            }
+          }
+        }
+        const topA = directList.slice(0, 4);
+        const aReaches = await Promise.all(topA.map(dA => fetchCoreScopeReach(baseUrl, dA._fullKey).then(r => ({ dA, links: normalizeReachLinks(r) }))));
+        let best3 = null;
+        for (const aEntry of aReaches) {
+          for (const lkM of aEntry.links) {
+            if (lkM.pubkey === pubkey || lkM.pubkey === aEntry.dA._fullKey) continue;
+            const hit = midToB.get(lkM.pubkey);
+            if (hit && hit.b.pubkey !== aEntry.dA._fullKey) {
+              const allBidir = lkM.bidir && hit.m.bidir && hit.b.bidir;
+              const score = (allBidir ? 3000 : 0) + hit.mScore + (lkM.bidir ? 400 : 0) + (Number(aEntry.dA.snr || 0) + 15) * 10;
+              if (!best3 || score > best3.score) {
+                best3 = { dA: aEntry.dA, m: lkM, b: hit.b, allBidir, score };
+              }
+            }
+          }
+        }
+        if (best3) {
+          pathInput.value = best3.dA._fullKey.slice(0, 4) + ', ' + best3.m.pubkey.slice(0, 4) + ', ' + best3.b.pubkey.slice(0, 4);
+          if (hintEl) {
+            hintEl.innerHTML = '<span class="c-ok">✓ 3 Hops gefunden:</span> Observer → <strong>' + escapeHtml(best3.dA._dispName) +
+              '</strong> (' + fmtSnr(best3.dA) + ') → <strong>' + escapeHtml(best3.m.name) + '</strong> → <strong>' +
+              escapeHtml(best3.b.name) + '</strong> → Ziel' + (best3.allBidir ? ' · bidir ✓' : '');
+          }
+          return;
+        }
+
+        if (hintEl) {
+          hintEl.innerHTML = '<span class="c-warn">Keine Route (&le;3 Hops) ueber CoreScope Reach gefunden — bitte Pfad manuell eintragen.</span>';
+        }
+      } catch (err) {
+        if (hintEl) hintEl.innerHTML = '<span class="c-err">Fehler bei Pfad-Ermittlung: ' + escapeHtml(err.message || 'Netzwerkfehler') + '</span>';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
     }
 
     function formatAgeShort(sec) {
@@ -1293,6 +1530,7 @@
     }
 
     function renderDirectHeard(list, lastRx) {
+      lastDirectHeardRaw = Array.isArray(list) ? list : [];
       ensureCoreScopeNodes();
       const lrxEl = document.getElementById('st-last-rx');
       if (lrxEl) {
@@ -1309,27 +1547,7 @@
         tbody.innerHTML = '<tr><td colspan="7" style="color:var(--text-muted); text-align:center;">Noch keine direkt gehoerten Repeater seit Boot...</td></tr>';
         return;
       }
-      // Client-seitige Deduplizierung nach aufgeloestem CoreScope-PubKey / Name (falls 1B & 2B getrennt ankamen)
-      const merged = [];
-      const byKey = new Map();
-      list.forEach(d => {
-        const cs = lookupCoreScopeNode(d.id);
-        const dispName = d.name || (cs && cs.name) || ('Hop ' + String(d.id || '').slice(0, 4));
-        const fullKey = (String(d.id || '').length === 64) ? String(d.id).toUpperCase() : (cs ? cs.pubkey : '');
-        const dedupKey = fullKey || dispName.toUpperCase();
-        const prev = byKey.get(dedupKey);
-        if (prev) {
-          prev.rx_count = (prev.rx_count || 0) + (d.rx_count || 1);
-          prev.rssi = (prev.rssi + Number(d.rssi || 0)) / 2;
-          prev.snr = (prev.snr + Number(d.snr || 0)) / 2;
-          if (String(d.id || '').length > String(prev.id || '').length) prev.id = d.id;
-          if ((d.age_s || 0) < (prev.age_s || 0)) { prev.age_s = d.age_s; prev.last_type = d.last_type; }
-        } else {
-          const item = Object.assign({}, d, { _dispName: dispName, _fullKey: fullKey });
-          byKey.set(dedupKey, item);
-          merged.push(item);
-        }
-      });
+      const merged = mergeDirectHeardList(list);
       tbody.innerHTML = merged.map(d => {
         const dispName = d._dispName;
         const fullKey = d._fullKey;
@@ -1884,7 +2102,7 @@
     }
 
     function pickCoreScopeNode(pubkey, name) {
-      addRepeaterRow({
+      const row = addRepeaterRow({
         name: name || pubkey.slice(0, 12),
         pubkey: pubkey,
         admin_pass: '',
@@ -1892,7 +2110,9 @@
         enabled: true
       });
       document.getElementById('cs-suggestions').classList.remove('visible');
-      showBanner('Repeater "' + (name || pubkey.slice(0, 8)) + '" uebernommen. Bitte 2-Byte-Pfad eintragen und speichern.', 'ok');
+      showBanner('Repeater "' + (name || pubkey.slice(0, 8)) + '" uebernommen — ermittle optimalen Pfad ueber CoreScope...', 'ok');
+      const autoBtn = row && row.querySelector('.rep-auto-path-btn');
+      if (autoBtn) autoFindRepeaterPath(autoBtn);
     }
 
     /* BROKER ROWS (Einklappbar via <details>) */
@@ -2068,11 +2288,16 @@
           </div>
           <div>
             <label>Fixer Pfad (2-Byte Hops, je 4 Hex-Zeichen, kommagetrennt)</label>
-            <input type="text" class="rep-path mono" value="${escapeHtml(pathStr)}" placeholder="1A2B, 3C4D">
+            <div style="display:flex; gap:6px; align-items:center;">
+              <input type="text" class="rep-path mono" value="${escapeHtml(pathStr)}" placeholder="1A2B, 3C4D" style="flex:1;">
+              <button type="button" class="btn btn-sm btn-secondary rep-auto-path-btn" onclick="autoFindRepeaterPath(this)" title="Optimalen 2-Byte-Pfad aus direkt gehoerten Repeatern + CoreScope Reach ermitteln">⚡ Auto-Pfad</button>
+            </div>
+            <div class="hint rep-path-hint" style="margin-top:4px;"></div>
           </div>
         </div>
       `;
       container.appendChild(div);
+      return div;
     }
 
     function triggerRowFetch(btn) {
