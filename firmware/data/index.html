@@ -692,8 +692,8 @@
               <tr>
                 <th>Repeater / Hop</th>
                 <th>Letzter Typ</th>
-                <th>RSSI</th>
-                <th>SNR</th>
+                <th>RSSI (&Oslash;5)</th>
+                <th>SNR (&Oslash;5)</th>
                 <th>Pakete</th>
                 <th>Zuletzt gehoert</th>
                 <th>CoreScope</th>
@@ -1309,10 +1309,30 @@
         tbody.innerHTML = '<tr><td colspan="7" style="color:var(--text-muted); text-align:center;">Noch keine direkt gehoerten Repeater seit Boot...</td></tr>';
         return;
       }
-      tbody.innerHTML = list.map(d => {
+      // Client-seitige Deduplizierung nach aufgeloestem CoreScope-PubKey / Name (falls 1B & 2B getrennt ankamen)
+      const merged = [];
+      const byKey = new Map();
+      list.forEach(d => {
         const cs = lookupCoreScopeNode(d.id);
         const dispName = d.name || (cs && cs.name) || ('Hop ' + String(d.id || '').slice(0, 4));
-        const fullKey = (String(d.id || '').length === 64) ? d.id : (cs ? cs.pubkey : '');
+        const fullKey = (String(d.id || '').length === 64) ? String(d.id).toUpperCase() : (cs ? cs.pubkey : '');
+        const dedupKey = fullKey || dispName.toUpperCase();
+        const prev = byKey.get(dedupKey);
+        if (prev) {
+          prev.rx_count = (prev.rx_count || 0) + (d.rx_count || 1);
+          prev.rssi = (prev.rssi + Number(d.rssi || 0)) / 2;
+          prev.snr = (prev.snr + Number(d.snr || 0)) / 2;
+          if (String(d.id || '').length > String(prev.id || '').length) prev.id = d.id;
+          if ((d.age_s || 0) < (prev.age_s || 0)) { prev.age_s = d.age_s; prev.last_type = d.last_type; }
+        } else {
+          const item = Object.assign({}, d, { _dispName: dispName, _fullKey: fullKey });
+          byKey.set(dedupKey, item);
+          merged.push(item);
+        }
+      });
+      tbody.innerHTML = merged.map(d => {
+        const dispName = d._dispName;
+        const fullKey = d._fullKey;
         const hopPrefix = String(d.id || '').slice(0, 4);
         const snrVal = Number(d.snr || 0);
         const snrCls = snrVal >= 2 ? 'c-ok' : (snrVal >= -5 ? 'c-warn' : 'c-err');

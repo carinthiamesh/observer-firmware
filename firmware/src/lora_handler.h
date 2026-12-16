@@ -111,15 +111,34 @@
 #endif
 
 struct DirectHeardNode {
+    static constexpr uint8_t AVG_WINDOW = 5;
     String id;          // PubKey (64 hex) oder Hop-Prefix (2-6 hex)
     String name;        // Bekannter Name (aus ADVERT oder Repeater-Config)
     String role;        // "repeater", "room", "companion", "unknown"
     String lastType;    // Letzter Pakettyp (ADVERT, REQ, GRP_TXT, ...)
-    float lastRssi = 0.0f;
-    float lastSnr = 0.0f;
+    float rssiSamples[AVG_WINDOW] = {};
+    float snrSamples[AVG_WINDOW] = {};
+    uint8_t sampleCount = 0;
+    uint8_t sampleIdx = 0;
+    float lastRssi = 0.0f;  // Durchschnitt der letzten <= 5 Pakete
+    float lastSnr = 0.0f;   // Durchschnitt der letzten <= 5 Pakete
     uint32_t rxCount = 0;
     time_t lastSeenEpoch = 0;
     unsigned long lastSeenMs = 0;
+
+    void pushSignalSample(float rssi, float snr) {
+        rssiSamples[sampleIdx] = rssi;
+        snrSamples[sampleIdx] = snr;
+        sampleIdx = (sampleIdx + 1) % AVG_WINDOW;
+        if (sampleCount < AVG_WINDOW) sampleCount++;
+        float sumRssi = 0.0f, sumSnr = 0.0f;
+        for (uint8_t i = 0; i < sampleCount; ++i) {
+            sumRssi += rssiSamples[i];
+            sumSnr += snrSamples[i];
+        }
+        lastRssi = sumRssi / static_cast<float>(sampleCount);
+        lastSnr = sumSnr / static_cast<float>(sampleCount);
+    }
 };
 
 struct LastRxPacketInfo {

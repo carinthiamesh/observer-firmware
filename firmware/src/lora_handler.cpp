@@ -1790,23 +1790,23 @@ void LoraHandler::recordPassiveRxPacket(const uint8_t* data, size_t len, float r
         }
     }
 
-    // Direkt gehoerten Repeater/Node in Ringliste (max 24 Eintraege) pflegen
+    // Direkt gehoerten Repeater/Node in Ringliste (max 24 Eintraege) dedupliziert pflegen (1B/2B/PubKey/Name)
     if (!directId.isEmpty() && (directRole == "repeater" || directRole == "room" || hopCount > 0)) {
         const unsigned long nowMs = millis();
         const time_t nowEp = time(nullptr);
+        const String resolvedName = !directName.isEmpty() ? directName : resolveNodeNameByPrefix(directId);
         bool updated = false;
         for (auto& d : _directHeard) {
-            const bool match = (d.id == directId) ||
-                               (d.id.length() == 64 && directId.length() <= 6 && d.id.startsWith(directId)) ||
-                               (directId.length() == 64 && d.id.length() <= 6 && directId.startsWith(d.id));
-            if (match) {
+            const bool idMatch = (d.id == directId) ||
+                                 (!d.id.isEmpty() && directId.startsWith(d.id)) ||
+                                 (!directId.isEmpty() && d.id.startsWith(directId));
+            const bool nameMatch = !resolvedName.isEmpty() && !d.name.isEmpty() && d.name.equalsIgnoreCase(resolvedName);
+            if (idMatch || nameMatch) {
                 if (directId.length() > d.id.length()) d.id = directId;
-                if (!directName.isEmpty()) d.name = directName;
-                else if (d.name.isEmpty()) d.name = resolveNodeNameByPrefix(d.id);
+                if (!resolvedName.isEmpty()) d.name = resolvedName;
                 if (directRole != "unknown") d.role = directRole;
                 d.lastType = pTypeStr;
-                d.lastRssi = rssi;
-                d.lastSnr = snr;
+                d.pushSignalSample(rssi, snr);
                 d.rxCount++;
                 d.lastSeenEpoch = nowEp;
                 d.lastSeenMs = nowMs;
@@ -1817,11 +1817,10 @@ void LoraHandler::recordPassiveRxPacket(const uint8_t* data, size_t len, float r
         if (!updated) {
             DirectHeardNode node;
             node.id = directId;
-            node.name = !directName.isEmpty() ? directName : resolveNodeNameByPrefix(directId);
+            node.name = resolvedName;
             node.role = directRole;
             node.lastType = pTypeStr;
-            node.lastRssi = rssi;
-            node.lastSnr = snr;
+            node.pushSignalSample(rssi, snr);
             node.rxCount = 1;
             node.lastSeenEpoch = nowEp;
             node.lastSeenMs = nowMs;
